@@ -79,4 +79,8 @@ Phase 1·2(미국 + 운영 자동화·품질·벤치마크)가 MVP이고, 한국
 
 ## 명령어
 
-아직 코드가 없다. 빌드·테스트·린트 명령이 생기면 여기에 추가한다.
+uv로 관리한다(Python 3.13, [ADR 0001](docs/decisions/0001-python-env.md)). pip로 직접 설치하지 않고, 의존성은 `uv add`(개발 도구는 `uv add --dev`)로만 추가해 `uv.lock`을 함께 커밋한다.
+
+- 환경 맞추기: `uv sync --locked` (잠금 파일과 다르면 실패)
+- 린트: `uv run ruff check` / 포맷: `uv run ruff format`
+- 테스트: `uv run pytest`, 하나만: `uv run pytest tests/test_x.py::test_name`
