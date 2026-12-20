@@ -61,15 +61,6 @@ plan.md §5 "개발 진행 방식"을 따른다. 설계는 완성형으로 두�
 
 Phase 1·2(미국 + 운영 자동화·품질·벤치마크)가 MVP이고, 한국 통합(Phase 3)과 퀀트 검증(Phase 4)은 확장 단계다.
 
-## 아키텍처 개요
-
-미국(나스닥)·한국(코스피·코스닥) 10년 치 일봉, 공시, 거시지표를 수집해 퀀트 백테스팅용 Gold 마트를 만드는 GCP 레이크하우스.
-
-- 수집: Cloud Run Jobs(Python) → GCS Bronze(원본 그대로 보존, 재처리용)
-- 변환: BigQuery + dbt로 Silver·Gold. Gold는 통합 팩터 마트, 한·미 선행지표 마트, 이상 탐지·내부자 거래 알림(후순위)
-- 오케스트레이션: GCE VM의 Airflow. Cloud Scheduler가 VM을 켜고, 부팅 후 catchup으로 실행하며, 종료 태스크(`trigger_rule=all_done`)와 `max_run_duration` 2시간으로 VM을 끈다. Composer·Dataproc 같은 상시 클러스터는 쓰지 않는다.
-- 소스: yfinance, SEC EDGAR(User-Agent 필수), FRED(미국) / pykrx·FinanceDataReader, OpenDART, ECOS(한국)
-
 ## 처음부터 지킬 규칙
 
 나중에 고치면 비싸거나 사고가 나는 것들이다.
