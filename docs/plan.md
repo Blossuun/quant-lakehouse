@@ -12,6 +12,7 @@ v3.1은 PIT 정합성의 빈틈 3가지(SEC 접수 시각 근거, 재보고 값,
 | v3.1 | companyfacts에는 같은 기간 값이 이후 공시에서 반복·재보고되고, frames API는 가장 마지막에 공시된 값을 골라 PIT에 쓰면 미래 참조가 됨 | 팩트를 (CIK, 항목, 기간, 공시일) 단위로 보존하고 as-of 시점까지 공시된 값만 사용. frames API는 쓰지 않음 |
 | v3.1 | 10-Q 손익·현금흐름은 연초 누적(YTD) 값이고 4분기는 별도 공시가 없음 | 분기 단독값·4분기·TTM 계산 규칙을 처음부터 정의 |
 | v3.1 | 수정주가는 새 배당·분할이 생기면 과거 값이 소급 변경되는데, Bronze를 파티션 덮어쓰기하면 받은 원본 이력이 사라짐 | Bronze는 수집일 경로로 추가만 하고, 멱등 덮어쓰기는 Silver에서 수행 |
+| v3.1 | 모듈별 로그 형식과 분석 위치가 정해지지 않아, 장애 원인 추적과 수집 성능 분석을 한곳에서 할 수 없음 | 공통 JSON 로그 형식·run_id를 정의하고, 로컬은 DuckDB, 클라우드는 Cloud Logging + Log Analytics로 중앙 분석(§2④) |
 | v3.1 | 크레딧은 이미 사용 중인데 만료일이 적혀 있지 않아 백필 일정의 기준이 없음 | 만료일 2027-03-10을 명시하고, 10년 백필을 그 전에 끝내는 것을 일정 기준으로 삼음 |
 | v3 | DAG가 실패하거나 멈춰 종료 태스크에 닿지 못하면 VM이 계속 켜져 과금됨. 부팅 직후 외부 트리거는 Airflow 워밍업 때문에 타이밍이 꼬임 | 종료 태스크에 trigger\_rule=all\_done, GCE max\_run\_duration 2시간으로 하드 컷오프. 외부 트리거 대신 부팅 후 catchup으로 Airflow가 스스로 실행 |
 | v3 | 상장폐지 종목 일봉을 무료로 주는 미국 시세 소스는 사실상 없어 탐색에 시간만 낭비됨 | 소스 탐색 단계를 없애고 생존 편향을 한계로 명시. 유니버스 스키마만 확장 가능하게 설계 |
@@ -81,6 +82,43 @@ v3.1은 PIT 정합성의 빈틈 3가지(SEC 접수 시각 근거, 재보고 값,
 2. **한·미 선행지표 마트:** 미국 빅테크·반도체 움직임이 한국 관련주 시가·변동성에 미치는 영향. 미국 종가 시각(UTC) 이후 처음 열리는 한국 거래 세션과 짝짓습니다.
 3. **이상 탐지·내부자 거래 알림(후순위):** 임원 자사주 집중 매수, 거래량·변동성 급등을 감지해 Slack으로 알립니다.
 
+### ④ 로깅과 중앙 분석
+
+모든 모듈(수집기, dbt, Airflow, 품질 테스트)이 같은 형식의 자세한 로그를 남기고, 한곳에서 SQL로 분석할 수 있게 합니다. 로컬과 클라우드에서 같은 형식을 써서 로컬에서 만든 분석 쿼리를 그대로 옮깁니다.
+
+**로그 형식:** 한 줄에 JSON 하나(JSON Lines)를 표준 출력으로 씁니다. Cloud Run은 표준 출력의 JSON을 자동으로 구조화 로그(`jsonPayload`)로 수집하고, `severity`·`message` 필드는 로그 항목의 심각도·본문으로 인식합니다.
+
+| 필드 | 내용 | 예 |
+| --- | --- | --- |
+| `timestamp`, `severity`, `message` | 시각(UTC), 수준, 본문 | `INFO` |
+| `component` | 모듈 이름 | `collector.yfinance`, `dbt`, `dq` |
+| `run_id` | 한 번의 배치 실행 ID. Airflow `run_id`를 Cloud Run Job 환경변수로 넘겨 모든 모듈이 공유 | `scheduled__2027-01-05` |
+| `event` | 정해진 이벤트 이름 | `fetch_start`, `fetch_ok`, `retry`, `fetch_fail`, `write_ok`, `dq_fail` |
+| `source`, `entity`, `as_of` | 데이터 소스, 종목(CIK·종목코드), 대상 날짜 | `sec`, `0000320193` |
+| `rows`, `bytes`, `duration_ms`, `attempt` | 처리량·소요 시간·재시도 횟수 | |
+| `error_type`, `error` | 예외 종류와 메시지(실패 시) | `HTTPError` |
+
+- **수준:** 요청 단위 상세는 `DEBUG`, 종목·파티션 단위 결과는 `INFO`, 재시도는 `WARNING`, 최종 실패는 `ERROR`. 기본 수준은 환경변수 `LOG_LEVEL`로 바꿉니다.
+- **비밀값 마스킹:** FRED·ECOS·OpenDART는 API 키를 URL 쿼리에 넣으므로, URL·헤더·예외 메시지를 로그에 쓰기 전에 키를 가립니다.
+- **dbt:** `--log-format json`으로 같은 방식의 JSON 로그를 남깁니다.
+
+**중앙 분석 위치**
+
+| 단계 | 수집 | 분석 |
+| --- | --- | --- |
+| 로컬 | 실행마다 `logs/<run_id>.jsonl` 파일 | DuckDB `read_json_auto('logs/*.jsonl')`로 SQL 분석 |
+| 클라우드 | Cloud Run은 표준 출력이 자동 수집됨. Airflow VM은 Ops Agent의 files 수신기 + JSON 파싱으로 Cloud Logging에 보냄 | Log Analytics로 업그레이드한 로그 버킷에서 SQL 분석. 시세·품질 테이블과 조인할 때만 linked BigQuery dataset 사용 |
+
+| 선택지 | 비용 | 장점 | 단점 |
+| --- | --- | --- | --- |
+| Cloud Logging + Log Analytics (기본안) | 프로젝트당 월 50GiB까지 수집 무료, Log Analytics 쿼리 추가 과금 없음, 30일 보존 포함 | 설정이 거의 없음, Cloud Run 자동 연동 | 30일 넘게 보존하면 과금 |
+| 로그 싱크로 BigQuery 테이블에 적재 | BigQuery 저장·쿼리 과금 | 파이프라인 데이터와 자유롭게 조인, 장기 보존 | 싱크·스키마 관리 필요 |
+| 자체 구축(Loki·ELK 등) | 상시 VM 비용 | 도구 선택 자유 | 상시 클러스터를 쓰지 않는 비용 원칙과 충돌 |
+
+클라우드 이전 시 기본안으로 시작하고, 보존 기간이나 조인 요구가 생기면 ADR로 다시 판단합니다. linked dataset을 BigQuery 엔진으로 조회할 때의 과금 방식은 공식 문서에서 확인하지 못해, 사용 전에 확인합니다.
+
+**분석 예:** 소스별 실패율·재시도 횟수, 종목별 수집 소요 시간 분포, run별 처리 행 수 추이, 품질 테스트 실패 목록.
+
 ## 3. 비용 전략
 
 크레딧이 끝난 뒤에도 Free Tier 중심으로 월 $20 이하에서 운영하는 것이 목표입니다. 목표 금액은 Phase 1 실측 후 확정합니다.
@@ -143,12 +181,13 @@ Phase 1과 2만 끝내도 완결된 포트폴리오(MVP)가 됩니다. 한국 �
 - Bronze는 수집일 경로로 추가만, Silver부터 멱등 적재
 - 공시 T+1 반영 규칙: 나중에 바꾸면 마트 전체를 다시 계산해야 함
 - 재보고 값 보존, 분기 단독값·4분기·TTM 계산 규칙, 수정주가·원주가 사용 기준: 위와 같은 이유
+- 공통 JSON 로그 형식과 run_id, 비밀값 마스킹: 모듈이 늘어난 뒤 바꾸면 모든 모듈과 분석 쿼리를 고쳐야 함
 
 **필요해질 때 넣을 것**
 
 - 어댑터 구조: 소스가 실제로 막힐 때 분리
 - 체크포인트·백오프: 백필 중 끊김을 겪은 뒤
-- DLQ, Slack 알림, Airflow: 수동 실행이 번거로워질 때
+- DLQ, Slack 알림, Airflow: 수동 실행이 번거로워질 때(Airflow VM의 Ops Agent 로그 수집도 이때)
 - Terraform: 리소스 구성이 어느 정도 굳은 뒤
 
 **첫 걸음**
@@ -176,6 +215,11 @@ Phase 1과 2만 끝내도 완결된 포트폴리오(MVP)가 됩니다. 한국 �
 - [Google Cloud 무료 기능 및 무료 체험](https://docs.cloud.google.com/free): $300 크레딧 90일 조건
 - [Google Cloud Free Trial FAQ](https://cloud.google.com/signup-faqs?hl=en): 가입 즉시 90일 시작, 일시 중지·연장 불가
 - [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces): submissions·companyfacts·frames API, frames는 마지막 공시 값 집계
+- [Cloud Run 로깅](https://docs.cloud.google.com/run/docs/logging): 표준 출력 JSON의 구조화 로그 수집
+- [Cloud Logging 구조화 로그](https://docs.cloud.google.com/logging/docs/structured-logging): severity·message 등 특수 필드
+- [Google Cloud Observability 가격](https://cloud.google.com/products/observability/pricing?hl=en): 월 50GiB 무료, Log Analytics 쿼리 무료, 30일 보존
+- [Log Analytics linked dataset](https://docs.cloud.google.com/logging/docs/analyze/query-linked-dataset): BigQuery에서 로그 조회
+- [Ops Agent 구성](https://docs.cloud.google.com/monitoring/agent/ops-agent/configuration): VM 로그 파일 수집
 - [yfinance Price Repair](https://ranaroussi.github.io/yfinance/advanced/price_repair.html): 수정주가 조정 누락 사례
 - [Compute Engine VM 실행 시간 제한](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime): max\_run\_duration으로 VM 자동 중지
 - [pykrx GitHub](https://github.com/sharebook-kr/pykrx): KRX 로그인 환경변수 필요
